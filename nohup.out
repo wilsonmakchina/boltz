@@ -1,0 +1,16 @@
+Traceback (most recent call last):
+  File "/mnt/public/brianwong/project/boltz//run_affinity.py", line 187, in <module>
+    combine_result(filepath,json_dir) 
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/public/brianwong/project/boltz//run_affinity.py", line 133, in combine_result
+    assert os.path.exists(json_dir)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/mnt/public/brianwong/project/boltz//run_affinity.py", line 191, in <module>
+    for f in os.listdir(project_dir):
+             ^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'Hyperpigmentation_smiles_sequence_pairs_20251204_boltz_result'
