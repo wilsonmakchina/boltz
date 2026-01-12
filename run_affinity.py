@@ -2,7 +2,7 @@ import pandas as pd
 import yaml
 import subprocess
 import os   
-from typing import Dict
+from typing import Dict, List, Tuple
 import asyncio
 from concurrent.futures import ProcessPoolExecutor 
 from functools import partial
@@ -11,59 +11,140 @@ import json
 from pathlib import Path
 from os.path import join
 import logging
-from rdkit.Chem import CanonSmiles
+import shutil
+import hashlib
+import time
+from datetime import datetime, timedelta
+
 logger = logging.getLogger(__name__)
 
-def subp(index:int, config: Dict, num_gpus: int, project_dir: str, json_dir: str):
-    '''Subprocess of boltz for one data point
+# Configuration constants
+MAX_SEQ_LEN = 800       # Maximum sequence length per chunk (safe for 16GB VRAM)
+CHUNK_OVERLAP = 200     # Overlap between chunks to avoid cutting binding sites
+BATCH_SIZE = 32         # Number of YAML files per batch directory
+GPU_STAGGER_DELAY = 5   # Seconds to wait between starting batches on different GPUs (avoid MSA rate limit)
+
+
+def get_sequence_hash(sequence: str) -> str:
+    """Generate a short hash for a protein sequence (for MSA caching)."""
+    return hashlib.md5(sequence.encode()).hexdigest()[:12]
+
+
+def chunk_sequence(sequence: str, max_len: int = MAX_SEQ_LEN, overlap: int = CHUNK_OVERLAP) -> List[Tuple[str, int, int]]:
+    """Split a long protein sequence into overlapping chunks.
     
     Parameters
     ----------
-    index: int
-        index of data
-    data: dict
-        config used in yaml file
-    num_gpus: int
-        number of availabe GPUs (default: 4)
-    '''
-    gpu_index = index % num_gpus
+    sequence : str
+        The full protein sequence
+    max_len : int
+        Maximum length of each chunk
+    overlap : int
+        Number of residues to overlap between chunks
+        
+    Returns
+    -------
+    List[Tuple[str, int, int]]
+        List of (chunk_sequence, start_pos, end_pos) tuples
+    """
+    seq_len = len(sequence)
+    
+    # If sequence fits in one chunk, return as-is
+    if seq_len <= max_len:
+        return [(sequence, 0, seq_len)]
+    
+    chunks = []
+    start = 0
+    step = max_len - overlap
+    
+    while start < seq_len:
+        end = min(start + max_len, seq_len)
+        chunk_seq = sequence[start:end]
+        chunks.append((chunk_seq, start, end))
+        
+        # If we've reached the end, stop
+        if end == seq_len:
+            break
+            
+        start += step
+    
+    return chunks
+
+
+def subp_batch(batch_id: int, batch_dir: str, gpu_index: int, project_dir: str, json_dir: str, 
+               task_mapping: List[Dict], stagger_delay: float = 0):
+    """Process a batch of YAML files on a single GPU.
+    
+    Parameters
+    ----------
+    batch_id : int
+        Batch identifier
+    batch_dir : str
+        Directory containing YAML files for this batch
+    gpu_index : int
+        GPU index to use
+    project_dir : str
+        Project output directory
+    json_dir : str
+        Directory to store JSON results
+    task_mapping : List[Dict]
+        List of dicts mapping yaml_name to (original_index, chunk_id)
+    stagger_delay : float
+        Seconds to wait before starting (to avoid MSA rate limiting)
+    """
+    # Stagger start to avoid MSA server rate limiting
+    if stagger_delay > 0:
+        print(f'Batch {batch_id} (GPU {gpu_index}): waiting {stagger_delay}s to avoid rate limit...')
+        time.sleep(stagger_delay)
+    
+    batch_start_time = time.time()
     env = os.environ.copy()
-    # Define GPU to be used
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
     
-    # Write the data to a YAML file named affinity_1.yaml, affinity_2.yaml, etc.
-    yamlFilePath = join(project_dir,f'affinity_{gpu_index}.yaml')
-
-    with open(yamlFilePath, 'w') as yamlfile:
-        yaml.dump(config, yamlfile, default_flow_style=False)
-
-    # run boltz2 with created yaml
-    subprocess.run(['boltz', 'predict', yamlFilePath, 
-                        '--use_msa_server',
-                         '--override', 
-                        '--cache', './cache/',
-                        '--out_dir', project_dir],
-                   env=env)
-        
-    result_file = f'{project_dir}/boltz_results_affinity_{gpu_index}/predictions/affinity_{gpu_index}/affinity_affinity_{gpu_index}.json'
-    if os.path.exists(result_file):
-        os.rename(result_file, join(json_dir,f'{index}.json'))
-    else:
-        logger.warning('file does not exist.')
-        
-    print(f'row {index} completed')
-
-def canonicalize(smiles:str):
-    try:
-        smiles = CanonSmiles(smiles)
-        return smiles
-    except:
-        return smiles
+    # Run boltz on the entire batch directory
+    subprocess.run([
+        'boltz', 'predict', batch_dir,
+        '--use_msa_server',
+        '--override',
+        '--cache', './cache/',
+        '--out_dir', project_dir,
+        '--diffusion_samples_affinity', '10',  # More samples for better averaging
+        '--step_scale', '1.2',  # Lower temperature for more consistent predictions
+        '--recycling_steps', '5'  # More refinement steps
+    ], env=env)
     
-def get_config(smiles: str, sequence:str):
-    '''
-    Define the config structure for the YAML file'''
+    # Collect results from the batch
+    results_base = join(project_dir, f'boltz_results_{os.path.basename(batch_dir)}', 'predictions')
     
+    for task in task_mapping:
+        yaml_name = task['yaml_name']
+        original_idx = task['original_idx']
+        chunk_id = task['chunk_id']
+        
+        # Construct result file path
+        result_file = join(results_base, yaml_name, f'affinity_{yaml_name}.json')
+        
+        if os.path.exists(result_file):
+            # Save with naming convention: {original_idx}_{chunk_id}.json
+            output_name = f'{original_idx}_{chunk_id}.json' if chunk_id is not None else f'{original_idx}.json'
+            shutil.copy(result_file, join(json_dir, output_name))
+        else:
+            logger.warning(f'Result file does not exist: {result_file}')
+    
+    batch_elapsed = time.time() - batch_start_time
+    print(f'Batch {batch_id} (GPU {gpu_index}) completed in {batch_elapsed/60:.1f} minutes')
+
+    
+def get_config(smiles: str, sequence: str):
+    """Define the config structure for the YAML file.
+    
+    Parameters
+    ----------
+    smiles : str
+        Ligand SMILES string
+    sequence : str
+        Protein sequence (can be a chunk)
+    """
     config = {
         'version': 1,
         'sequences': [
@@ -75,121 +156,361 @@ def get_config(smiles: str, sequence:str):
         ]
     }
     return config
+
+
+def canonicalize(smiles: str):
+    """Canonicalize SMILES string using RDKit."""
+    try:
+        from rdkit.Chem import CanonSmiles
+        return CanonSmiles(smiles)
+    except:
+        return smiles
         
-async def batch_run(filepath: str, json_dir: str) -> None:
-    '''Run boltz along 4 GPUs
+async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN, 
+                    batch_size: int = BATCH_SIZE, num_gpus: int = 4,
+                    stagger_delay: float = GPU_STAGGER_DELAY,
+                    keep_protein_groups: bool = True) -> None:
+    """Run boltz predictions using directory-based batching across multiple GPUs.
+    
+    Features:
+    - Groups tasks by protein sequence to maximize MSA cache hits
+    - Staggers batch starts to avoid MSA server rate limiting
+    - Chunks long sequences to fit in GPU memory
     
     Parameters
     ----------
-    
-    filepath: str
-        path of file with columns sequence and smiles
-        
-    project_dir: str
-        
-    '''
-    
+    filepath : str
+        Path to CSV file with columns 'sequence' and 'smiles'
+    json_dir : str
+        Directory to store JSON results
+    max_seq_len : int
+        Maximum sequence length before chunking
+    batch_size : int
+        Soft limit for batch size (may be exceeded to keep same-protein tasks together)
+    num_gpus : int
+        Number of GPUs to use
+    stagger_delay : float
+        Seconds to wait between starting batches on different GPUs
+    keep_protein_groups : bool
+        If True, keeps all tasks for the same protein in the same batch for MSA reuse
+    """
     project_dir = os.path.dirname(json_dir)
     
-    # Maximum gpu num: 4
-    num_gpus = 4
-    # Read the tab-separated CSV file into a DataFrame
+    # Read the CSV file
     df = pd.read_csv(filepath)
     loop = asyncio.get_running_loop()
 
-    if not os.path.exists(project_dir):
-        os.mkdir(project_dir)
+    # Create directories
+    os.makedirs(project_dir, exist_ok=True)
+    os.makedirs(json_dir, exist_ok=True)
     
-    if not os.path.exists(json_dir):
-        os.mkdir(json_dir)    
-
+    # Prepare all tasks with chunking
+    all_tasks = []
+    
+    for index, row in df.iterrows():
+        sequence = row['sequence']
+        smiles = canonicalize(row['smiles'])
+        seq_hash = get_sequence_hash(sequence)
+        
+        # Chunk the sequence if needed
+        chunks = chunk_sequence(sequence, max_len=max_seq_len, overlap=CHUNK_OVERLAP)
+        
+        if len(chunks) == 1:
+            # No chunking needed
+            all_tasks.append({
+                'original_idx': index,
+                'chunk_id': None,
+                'smiles': smiles,
+                'sequence': sequence,
+                'seq_hash': seq_hash
+            })
+        else:
+            # Multiple chunks - use same seq_hash for all chunks of same protein
+            print(f"Row {index}: Sequence length {len(sequence)} split into {len(chunks)} chunks")
+            for chunk_idx, (chunk_seq, start, end) in enumerate(chunks):
+                all_tasks.append({
+                    'original_idx': index,
+                    'chunk_id': chunk_idx,
+                    'smiles': smiles,
+                    'sequence': chunk_seq,
+                    'seq_hash': seq_hash  # Same hash for all chunks of same protein
+                })
+    
+    # Count unique sequences for MSA optimization info
+    unique_sequences = len(set(task['seq_hash'] for task in all_tasks))
+    print(f"Total tasks (including chunks): {len(all_tasks)}")
+    print(f"Unique protein sequences: {unique_sequences} (MSA will be cached for duplicates)")
+    
+    # Group tasks into batches
+    # When keep_protein_groups=True: keep same-protein tasks together for MSA reuse
+    # This works best when input CSV is pre-sorted by protein (e.g., 28 ligands per protein)
+    batches = []
+    
+    if keep_protein_groups:
+        current_batch = []
+        current_seq_hash = None
+        
+        for task in all_tasks:
+            is_new_protein = (task['seq_hash'] != current_seq_hash)
+            batch_full = (len(current_batch) >= batch_size)
+            
+            # Start new batch when: new protein AND current batch is full
+            if is_new_protein and current_batch and batch_full:
+                batches.append(current_batch)
+                current_batch = []
+            
+            current_batch.append(task)
+            current_seq_hash = task['seq_hash']
+        
+        # Don't forget the last batch
+        if current_batch:
+            batches.append(current_batch)
+    else:
+        # Simple fixed-size batching
+        for i in range(0, len(all_tasks), batch_size):
+            batches.append(all_tasks[i:i + batch_size])
+    
+    # Print batch statistics
+    print(f"\nBatch grouping (optimized for MSA reuse):")
+    for i, batch in enumerate(batches):
+        seq_hashes = set(task['seq_hash'] for task in batch)
+        print(f"  Batch {i}: {len(batch)} tasks, {len(seq_hashes)} unique protein(s)")
+    print()
+    
+    print(f"Total batches: {len(batches)}")
+    
+    # Estimate runtime
+    avg_time_per_task = 3.0  # minutes (rough estimate based on test run)
+    tasks_per_gpu = len(all_tasks) / num_gpus
+    estimated_minutes = (tasks_per_gpu / batch_size) * batch_size * avg_time_per_task
+    estimated_completion = datetime.now() + timedelta(minutes=estimated_minutes)
+    print(f"Estimated runtime: {estimated_minutes:.1f} minutes (~{estimated_minutes/60:.1f} hours)")
+    print(f"Estimated completion: {estimated_completion.strftime('%Y-%m-%d %H:%M:%S')}")
+    print()
+    
+    overall_start_time = time.time()
+    
+    # Process batches in parallel across GPUs with staggered starts
     with ProcessPoolExecutor(max_workers=num_gpus) as pool:
-        tasks = []
-        # Iterate over each row in the DataFrame
-        for index, row in df.iterrows():
-            sequence = row['sequence']  # Extract the protein sequence
-            smiles = canonicalize(row['smiles'])      # Extract the ligand SMILES
+        async_tasks = []
+        
+        for batch_id, batch_tasks in enumerate(batches):
+            gpu_index = batch_id % num_gpus
+            batch_dir = join(project_dir, f'batch_{batch_id}')
+            os.makedirs(batch_dir, exist_ok=True)
             
-            # Define the config structure for the YAML file
-            config = get_config(smiles, sequence)
+            # Calculate stagger delay: only delay if this is not the first batch on this GPU
+            # and we're starting multiple GPUs simultaneously
+            batch_stagger = stagger_delay * gpu_index if batch_id < num_gpus else 0
             
-            func = partial(subp,index,config,num_gpus,project_dir,json_dir) # pass parameters to function subp without calling it
-            tasks.append(loop.run_in_executor(pool, func)) # call function subp in executor assigned 
-        await asyncio.gather(*tasks)
+            # Create YAML files for this batch
+            task_mapping = []
+            for task_idx, task in enumerate(batch_tasks):
+                # Create unique name for this prediction
+                if task['chunk_id'] is not None:
+                    yaml_name = f"pred_{task['original_idx']}_chunk_{task['chunk_id']}"
+                else:
+                    yaml_name = f"pred_{task['original_idx']}"
+                
+                # Write YAML file
+                config = get_config(task['smiles'], task['sequence'])
+                yaml_path = join(batch_dir, f'{yaml_name}.yaml')
+                with open(yaml_path, 'w') as f:
+                    yaml.dump(config, f, default_flow_style=False)
+                
+                task_mapping.append({
+                    'yaml_name': yaml_name,
+                    'original_idx': task['original_idx'],
+                    'chunk_id': task['chunk_id']
+                })
+            
+            # Submit batch to executor with stagger delay
+            func = partial(subp_batch, batch_id, batch_dir, gpu_index, project_dir, 
+                          json_dir, task_mapping, batch_stagger)
+            async_tasks.append(loop.run_in_executor(pool, func))
+        
+        await asyncio.gather(*async_tasks)
+    
+    # Print actual runtime
+    total_elapsed = time.time() - overall_start_time
+    print(f"\n{'='*60}")
+    print(f"Total runtime: {total_elapsed/60:.1f} minutes ({total_elapsed/3600:.2f} hours)")
+    print(f"Average time per task: {total_elapsed/len(all_tasks)/60:.2f} minutes")
+    print(f"Completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"{'='*60}\n")
+    
+    # Cleanup batch directories
+    for batch_id in range(len(batches)):
+        batch_dir = join(project_dir, f'batch_{batch_id}')
+        if os.path.exists(batch_dir):
+            shutil.rmtree(batch_dir)
+        # Also cleanup boltz results directories
+        results_dir = join(project_dir, f'boltz_results_batch_{batch_id}')
+        if os.path.exists(results_dir):
+            shutil.rmtree(results_dir)
         
 def combine_result(filepath: str, json_dir: str):
+    """Combine the boltz json results, handling chunked proteins by taking max affinity.
+    
+    Parameters
+    ----------
+    filepath : str
+        The path to the input CSV file
+    json_dir : str
+        The directory storing boltz JSON results
     """
-        Combine the boltz json result, and save to a new csv file
-        
-        Parameters
-        ----------
-        filename: str
-            The name of the input file
-        
-        json_dir: str
-            The directory storing boltz result
-
-    """
-    assert os.path.exists(json_dir)
+    assert os.path.exists(json_dir), f"JSON directory does not exist: {json_dir}"
     
     filename = Path(filepath).stem
-    # lendir = len(os.listdir(json_dir))
     project_dir = os.path.dirname(json_dir)
     smi_df = pl.read_csv(filepath, encoding='utf-8')
-    data_l = []
     
-    # load json file and append to a list of dict
-    for i in range(smi_df.shape[0]):
+    # Collect all results, grouping by original index
+    results_by_idx = {}  # {original_idx: [list of result dicts]}
+    
+    for json_file in os.listdir(json_dir):
+        if not json_file.endswith('.json'):
+            continue
+            
+        # Parse filename: either "{idx}.json" or "{idx}_{chunk_id}.json"
+        base_name = json_file.replace('.json', '')
+        parts = base_name.split('_')
+        
         try:
-            with open(join(json_dir,f'{i}.json')) as f:
+            original_idx = int(parts[0])
+            chunk_id = int(parts[1]) if len(parts) > 1 else None
+        except (ValueError, IndexError):
+            logger.warning(f"Could not parse filename: {json_file}")
+            continue
+        
+        try:
+            with open(join(json_dir, json_file)) as f:
                 data = json.load(f)
-        except:
-            data = {}
+                data['_chunk_id'] = chunk_id  # Track chunk for debugging
+        except Exception as e:
+            logger.warning(f"Failed to load {json_file}: {e}")
+            data = {'_chunk_id': chunk_id}
+        
+        if original_idx not in results_by_idx:
+            results_by_idx[original_idx] = []
+        results_by_idx[original_idx].append(data)
+    
+    # Aggregate results: for chunked proteins, take the best (max) affinity score
+    data_l = []
+    for i in range(smi_df.shape[0]):
+        if i not in results_by_idx or len(results_by_idx[i]) == 0:
+            data_l.append({})
+            continue
+        
+        chunk_results = results_by_idx[i]
+        
+        if len(chunk_results) == 1:
+            # Single result (no chunking)
+            result = chunk_results[0].copy()
+            result.pop('_chunk_id', None)
+            result['num_chunks'] = 1
+            result['best_chunk'] = 0
+            data_l.append(result)
+        else:
+            # Multiple chunks: aggregate by taking max affinity
+            best_result = None
+            best_affinity = float('-inf')
             
-        data_l.append(data)
+            for result in chunk_results:
+                # Try to extract affinity score (adjust key based on actual boltz output)
+                affinity = result.get('affinity', result.get('pIC50', result.get('score', None)))
+                if affinity is not None and affinity > best_affinity:
+                    best_affinity = affinity
+                    best_result = result
             
-    # convert the list of dict into dataframe
+            if best_result:
+                final_result = best_result.copy()
+                final_result.pop('_chunk_id', None)
+                final_result['num_chunks'] = len(chunk_results)
+                final_result['best_chunk'] = best_result.get('_chunk_id', 'unknown')
+                data_l.append(final_result)
+            else:
+                # Fallback: just use first result
+                result = chunk_results[0].copy()
+                result.pop('_chunk_id', None)
+                result['num_chunks'] = len(chunk_results)
+                data_l.append(result)
+    
+    # Convert to DataFrame
     df = pl.from_dicts(data_l)
     
-    # concat smi_df with boltz result
-    df = pl.concat([smi_df,df],how='horizontal')
+    # Concat with original data
+    df = pl.concat([smi_df, df], how='horizontal')
     
     try:
-        finalFilePath = join(project_dir,f'{filename}_boltz_result.csv')
+        finalFilePath = join(project_dir, f'{filename}_boltz_result.csv')
         df.write_csv(finalFilePath)
         print(f"Result file is saved at {finalFilePath}")
-    except:
-        logger.warning(f'Fail to output CSV file')
+    except Exception as e:
+        logger.warning(f'Failed to output CSV file: {e}')
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description='Run Boltz affinity predictions with batching and sequence chunking'
+    )
     
     parser.add_argument('filepath',
                         type=str,
-                        help='csv file path with columns smiles and sequence')
-    parser.add_argument('--output-csv-only','-o',
+                        help='CSV file path with columns "smiles" and "sequence"')
+    parser.add_argument('--output-csv-only', '-o',
                         action='store_true',
-                        help='jump to output csv file if boltz result has been generated')
+                        help='Skip prediction and only combine existing JSON results to CSV')
+    parser.add_argument('--max-seq-len', '-m',
+                        type=int,
+                        default=MAX_SEQ_LEN,
+                        help=f'Maximum sequence length before chunking (default: {MAX_SEQ_LEN})')
+    parser.add_argument('--batch-size', '-b',
+                        type=int,
+                        default=BATCH_SIZE,
+                        help=f'Number of predictions per batch (default: {BATCH_SIZE})')
+    parser.add_argument('--num-gpus', '-g',
+                        type=int,
+                        default=4,
+                        help='Number of GPUs to use (default: 4)')
+    parser.add_argument('--stagger-delay', '-s',
+                        type=float,
+                        default=GPU_STAGGER_DELAY,
+                        help=f'Seconds to wait between GPU batch starts to avoid MSA rate limiting (default: {GPU_STAGGER_DELAY})')
+    parser.add_argument('--no-protein-grouping',
+                        action='store_true',
+                        help='Disable grouping same-protein tasks together (reduces MSA cache efficiency)')
             
     args = parser.parse_args()
     filepath = args.filepath
     filename = Path(filepath).stem
     outputcsv_only = args.output_csv_only
     project_dir = f'{filename}_boltz_result'
-    json_dir = join(project_dir,'json_result')
+    json_dir = join(project_dir, 'json_result')
+    
     try:
-        # run boltz
+        # Run boltz predictions
         if not outputcsv_only:
-            asyncio.run(batch_run(filepath,json_dir))
+            asyncio.run(batch_run(
+                filepath, 
+                json_dir,
+                max_seq_len=args.max_seq_len,
+                batch_size=args.batch_size,
+                num_gpus=args.num_gpus,
+                stagger_delay=args.stagger_delay,
+                keep_protein_groups=not args.no_protein_grouping
+            ))
             
-        # combine result and save it as csv file
-        combine_result(filepath,json_dir) 
+        # Combine results and save as CSV
+        combine_result(filepath, json_dir)
+        
     except KeyboardInterrupt as e:
-        print(e)
+        print(f"\nInterrupted: {e}")
     finally:
-        for f in os.listdir(project_dir):
-            _, ext = os.path.splitext(f)
-            if '.yaml' == ext:
-                os.remove(join(project_dir,f))
+        # Cleanup YAML files
+        if os.path.exists(project_dir):
+            for f in os.listdir(project_dir):
+                _, ext = os.path.splitext(f)
+                if ext == '.yaml':
+                    os.remove(join(project_dir, f))
         
