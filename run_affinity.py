@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 MAX_SEQ_LEN = 800       # Maximum sequence length per chunk (safe for 16GB VRAM)
 CHUNK_OVERLAP = 200     # Overlap between chunks to avoid cutting binding sites
 BATCH_SIZE = 32         # Number of YAML files per batch directory
-GPU_STAGGER_DELAY = 5   # Seconds to wait between starting batches on different GPUs (avoid MSA rate limit)
+GPU_STAGGER_DELAY = 10  # Seconds to wait between batch starts (avoid MSA rate limit)
+MAX_GROUP_SIZE = 32     # Maximum tasks per protein group before splitting (avoid huge batches)
 
 
 def get_sequence_hash(sequence: str) -> str:
@@ -169,7 +170,9 @@ def canonicalize(smiles: str):
 async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN, 
                     batch_size: int = BATCH_SIZE, num_gpus: int = 4,
                     stagger_delay: float = GPU_STAGGER_DELAY,
-                    keep_protein_groups: bool = True) -> None:
+                    keep_protein_groups: bool = True,
+                    max_group_size: int = MAX_GROUP_SIZE,
+                    top_n_rows: int = None) -> None:
     """Run boltz predictions using directory-based batching across multiple GPUs.
     
     Features:
@@ -193,11 +196,22 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
         Seconds to wait between starting batches on different GPUs
     keep_protein_groups : bool
         If True, keeps all tasks for the same protein in the same batch for MSA reuse
+    max_group_size : int
+        Maximum tasks per protein group before splitting into multiple batches
+    top_n_rows : int, optional
+        Process only the first N rows from the CSV file (useful for testing)
     """
     project_dir = os.path.dirname(json_dir)
     
     # Read the CSV file
     df = pd.read_csv(filepath)
+    
+    # Limit to top N rows if specified
+    if top_n_rows is not None and top_n_rows > 0:
+        original_count = len(df)
+        df = df.head(top_n_rows)
+        print(f"Processing top {len(df)} rows out of {original_count} total rows")
+    
     loop = asyncio.get_running_loop()
 
     # Create directories
@@ -209,7 +223,20 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
     
     for index, row in df.iterrows():
         sequence = row['sequence']
-        smiles = canonicalize(row['smiles'])
+        smiles = row['smiles']
+        
+        # Validate inputs
+        if pd.isna(sequence) or pd.isna(smiles):
+            logger.warning(f"Row {index}: skipping due to missing sequence or smiles")
+            continue
+        
+        sequence = str(sequence).strip()
+        smiles = canonicalize(str(smiles).strip())
+        
+        if not sequence or not smiles:
+            logger.warning(f"Row {index}: skipping due to empty sequence or smiles")
+            continue
+        
         seq_hash = get_sequence_hash(sequence)
         
         # Chunk the sequence if needed
@@ -243,24 +270,33 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
     
     # Group tasks into batches
     # When keep_protein_groups=True: keep same-protein tasks together for MSA reuse
-    # This works best when input CSV is pre-sorted by protein (e.g., 28 ligands per protein)
+    # max_group_size caps how many tasks per protein go into one batch (avoids huge batches)
     batches = []
     
     if keep_protein_groups:
         current_batch = []
         current_seq_hash = None
+        current_protein_count = 0  # Track tasks for current protein in this batch
         
         for task in all_tasks:
             is_new_protein = (task['seq_hash'] != current_seq_hash)
             batch_full = (len(current_batch) >= batch_size)
+            protein_group_full = (current_protein_count >= max_group_size)
             
-            # Start new batch when: new protein AND current batch is full
-            if is_new_protein and current_batch and batch_full:
+            # Start new batch when:
+            # 1. New protein AND current batch is full, OR
+            # 2. Current protein group exceeds max_group_size (split large groups)
+            if (is_new_protein and current_batch and batch_full) or protein_group_full:
                 batches.append(current_batch)
                 current_batch = []
+                current_protein_count = 0
+            
+            if is_new_protein:
+                current_protein_count = 0
             
             current_batch.append(task)
             current_seq_hash = task['seq_hash']
+            current_protein_count += 1
         
         # Don't forget the last batch
         if current_batch:
@@ -299,9 +335,9 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
             batch_dir = join(project_dir, f'batch_{batch_id}')
             os.makedirs(batch_dir, exist_ok=True)
             
-            # Calculate stagger delay: only delay if this is not the first batch on this GPU
-            # and we're starting multiple GPUs simultaneously
-            batch_stagger = stagger_delay * gpu_index if batch_id < num_gpus else 0
+            # Calculate stagger delay for EVERY batch to avoid MSA rate limits
+            # Each batch waits: base_delay * batch_id (spreads all batches over time)
+            batch_stagger = stagger_delay * batch_id
             
             # Create YAML files for this batch
             task_mapping = []
@@ -480,6 +516,14 @@ if __name__ == "__main__":
     parser.add_argument('--no-protein-grouping',
                         action='store_true',
                         help='Disable grouping same-protein tasks together (reduces MSA cache efficiency)')
+    parser.add_argument('--max-group-size', '-G',
+                        type=int,
+                        default=MAX_GROUP_SIZE,
+                        help=f'Maximum tasks per protein group before splitting (default: {MAX_GROUP_SIZE})')
+    parser.add_argument('--top-n', '-n',
+                        type=int,
+                        default=None,
+                        help='Process only the first N rows from the CSV file (useful for testing)')
             
     args = parser.parse_args()
     filepath = args.filepath
@@ -498,7 +542,9 @@ if __name__ == "__main__":
                 batch_size=args.batch_size,
                 num_gpus=args.num_gpus,
                 stagger_delay=args.stagger_delay,
-                keep_protein_groups=not args.no_protein_grouping
+                keep_protein_groups=not args.no_protein_grouping,
+                max_group_size=args.max_group_size,
+                top_n_rows=args.top_n
             ))
             
         # Combine results and save as CSV
