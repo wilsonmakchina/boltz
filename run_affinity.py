@@ -21,9 +21,16 @@ logger = logging.getLogger(__name__)
 # Configuration constants
 MAX_SEQ_LEN = 800       # Maximum sequence length per chunk (safe for 16GB VRAM)
 CHUNK_OVERLAP = 200     # Overlap between chunks to avoid cutting binding sites
-BATCH_SIZE = 32         # Number of YAML files per batch directory
-GPU_STAGGER_DELAY = 10  # Seconds to wait between batch starts (avoid MSA rate limit)
+BATCH_SIZE = 1         # Number of YAML files per batch directory
 MAX_GROUP_SIZE = 32     # Maximum tasks per protein group before splitting (avoid huge batches)
+
+# Boltz prediction parameters
+DIFFUSION_SAMPLES_AFFINITY = 10  # Number of diffusion samples for affinity prediction (higher = better averaging)
+RECYCLING_STEPS = 5              # Number of structure refinement iterations (higher = more accurate)
+SAMPLING_STEPS_AFFINITY = 200     # Number of sampling steps for affinity prediction
+
+# Optional: override Boltz default step_scale. Set to None to use Boltz defaults.
+STEP_SCALE = None
 
 
 def get_sequence_hash(sequence: str) -> str:
@@ -73,7 +80,7 @@ def chunk_sequence(sequence: str, max_len: int = MAX_SEQ_LEN, overlap: int = CHU
 
 
 def subp_batch(batch_id: int, batch_dir: str, gpu_index: int, project_dir: str, json_dir: str, 
-               task_mapping: List[Dict], stagger_delay: float = 0):
+               task_mapping: List[Dict]):
     """Process a batch of YAML files on a single GPU.
     
     Parameters
@@ -90,32 +97,39 @@ def subp_batch(batch_id: int, batch_dir: str, gpu_index: int, project_dir: str, 
         Directory to store JSON results
     task_mapping : List[Dict]
         List of dicts mapping yaml_name to (original_index, chunk_id)
-    stagger_delay : float
-        Seconds to wait before starting (to avoid MSA rate limiting)
     """
-    # Stagger start to avoid MSA server rate limiting
-    if stagger_delay > 0:
-        print(f'Batch {batch_id} (GPU {gpu_index}): waiting {stagger_delay}s to avoid rate limit...')
-        time.sleep(stagger_delay)
-    
     batch_start_time = time.time()
+    print(f'Batch {batch_id} starting on GPU {gpu_index}...')
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+
+    cache_dir = os.path.abspath('./cache/')
+    out_dir = os.path.abspath(project_dir)
     
-    # Run boltz on the entire batch directory
-    subprocess.run([
+    # Run boltz on the entire batch directory (using pre-computed MSAs)
+    cmd = [
         'boltz', 'predict', batch_dir,
-        '--use_msa_server',
         '--override',
-        '--cache', './cache/',
-        '--out_dir', project_dir,
-        '--diffusion_samples_affinity', '10',  # More samples for better averaging
-        '--step_scale', '1.2',  # Lower temperature for more consistent predictions
-        '--recycling_steps', '5'  # More refinement steps
-    ], env=env)
+        '--cache', cache_dir,
+        '--out_dir', out_dir,
+        '--diffusion_samples_affinity', str(DIFFUSION_SAMPLES_AFFINITY),
+        '--sampling_steps_affinity', str(SAMPLING_STEPS_AFFINITY),
+        '--recycling_steps', str(RECYCLING_STEPS)
+    ]
+
+    if STEP_SCALE is not None:
+        cmd.extend(['--step_scale', str(STEP_SCALE)])
+
+    completed = subprocess.run(cmd, env=env)
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"boltz predict failed for batch {batch_id} (GPU {gpu_index}) with exit code {completed.returncode}"
+        )
     
     # Collect results from the batch
     results_base = join(project_dir, f'boltz_results_{os.path.basename(batch_dir)}', 'predictions')
+    if not os.path.exists(results_base):
+        logger.warning(f"Results directory does not exist: {results_base}")
     
     for task in task_mapping:
         yaml_name = task['yaml_name']
@@ -136,7 +150,7 @@ def subp_batch(batch_id: int, batch_dir: str, gpu_index: int, project_dir: str, 
     print(f'Batch {batch_id} (GPU {gpu_index}) completed in {batch_elapsed/60:.1f} minutes')
 
     
-def get_config(smiles: str, sequence: str):
+def get_config(smiles: str, sequence: str, msa_path: str = None):
     """Define the config structure for the YAML file.
     
     Parameters
@@ -145,11 +159,19 @@ def get_config(smiles: str, sequence: str):
         Ligand SMILES string
     sequence : str
         Protein sequence (can be a chunk)
+    msa_path : str, optional
+        Path to pre-computed MSA file (if available)
     """
+    protein_config = {'id': 'A', 'sequence': sequence}
+    
+    # Add MSA path if provided
+    if msa_path:
+        protein_config['msa'] = msa_path
+    
     config = {
         'version': 1,
         'sequences': [
-            {'protein': {'id': 'A', 'sequence': sequence}},
+            {'protein': protein_config},
             {'ligand': {'id': 'B', 'smiles': smiles}}
         ],
         'properties': [
@@ -169,15 +191,16 @@ def canonicalize(smiles: str):
         
 async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN, 
                     batch_size: int = BATCH_SIZE, num_gpus: int = 4,
-                    stagger_delay: float = GPU_STAGGER_DELAY,
                     keep_protein_groups: bool = True,
                     max_group_size: int = MAX_GROUP_SIZE,
-                    top_n_rows: int = None) -> None:
+                    top_n_rows: int = None,
+                    msa_cache_dir: str = './cache/msa') -> None:
     """Run boltz predictions using directory-based batching across multiple GPUs.
     
     Features:
+    - Uses pre-computed MSAs from cache (no MSA server calls)
+    - Dynamic work distribution: GPUs pick up next batch as soon as they finish
     - Groups tasks by protein sequence to maximize MSA cache hits
-    - Staggers batch starts to avoid MSA server rate limiting
     - Chunks long sequences to fit in GPU memory
     
     Parameters
@@ -192,16 +215,23 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
         Soft limit for batch size (may be exceeded to keep same-protein tasks together)
     num_gpus : int
         Number of GPUs to use
-    stagger_delay : float
-        Seconds to wait between starting batches on different GPUs
     keep_protein_groups : bool
         If True, keeps all tasks for the same protein in the same batch for MSA reuse
     max_group_size : int
         Maximum tasks per protein group before splitting into multiple batches
     top_n_rows : int, optional
         Process only the first N rows from the CSV file (useful for testing)
+    msa_cache_dir : str
+        Directory containing pre-computed MSA files (default: ./cache/msa)
     """
     project_dir = os.path.dirname(json_dir)
+    msa_cache_path = Path(msa_cache_dir)
+
+    if not msa_cache_path.exists():
+        raise FileNotFoundError(
+            f"MSA cache directory not found: {msa_cache_path}. "
+            f"Run: python scripts/generate_msa.py {filepath} --cache-dir {msa_cache_path.parent}"
+        )
     
     # Read the CSV file
     df = pd.read_csv(filepath)
@@ -244,29 +274,64 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
         
         if len(chunks) == 1:
             # No chunking needed
+            chunk_hash = get_sequence_hash(sequence)  # Hash of actual sequence
+            msa_file = msa_cache_path / f"{chunk_hash}.csv"
+            
             all_tasks.append({
                 'original_idx': index,
                 'chunk_id': None,
                 'smiles': smiles,
                 'sequence': sequence,
-                'seq_hash': seq_hash
+                'seq_hash': seq_hash,
+                'chunk_hash': chunk_hash,
+                'msa_path': str(msa_file) if msa_file.exists() else None
             })
         else:
-            # Multiple chunks - use same seq_hash for all chunks of same protein
+            # Multiple chunks - hash each chunk individually for MSA lookup
             print(f"Row {index}: Sequence length {len(sequence)} split into {len(chunks)} chunks")
             for chunk_idx, (chunk_seq, start, end) in enumerate(chunks):
+                chunk_hash = get_sequence_hash(chunk_seq)  # Hash of chunk sequence
+                msa_file = msa_cache_path / f"{chunk_hash}.csv"
+                
                 all_tasks.append({
                     'original_idx': index,
                     'chunk_id': chunk_idx,
                     'smiles': smiles,
                     'sequence': chunk_seq,
-                    'seq_hash': seq_hash  # Same hash for all chunks of same protein
+                    'seq_hash': seq_hash,  # Original protein hash (for grouping)
+                    'chunk_hash': chunk_hash,  # Chunk-specific hash (for MSA)
+                    'msa_path': str(msa_file) if msa_file.exists() else None
                 })
+
+    if keep_protein_groups:
+        # Ensure grouping actually works: sort tasks so identical proteins are adjacent.
+        all_tasks.sort(
+            key=lambda t: (
+                t['seq_hash'],
+                t['original_idx'],
+                -1 if t['chunk_id'] is None else t['chunk_id'],
+            )
+        )
     
-    # Count unique sequences for MSA optimization info
-    unique_sequences = len(set(task['seq_hash'] for task in all_tasks))
+    # Validate MSA availability
+    tasks_with_msa = sum(1 for task in all_tasks if task['msa_path'])
+    tasks_without_msa = len(all_tasks) - tasks_with_msa
+    
     print(f"Total tasks (including chunks): {len(all_tasks)}")
-    print(f"Unique protein sequences: {unique_sequences} (MSA will be cached for duplicates)")
+    print(f"Tasks with pre-computed MSA: {tasks_with_msa}/{len(all_tasks)}")
+    
+    if tasks_without_msa > 0:
+        logger.error(f"⚠ WARNING: {tasks_without_msa} tasks are missing pre-computed MSAs!")
+        logger.error(f"Please run: python scripts/generate_msa.py {filepath} --cache-dir {os.path.dirname(msa_cache_dir)}")
+        
+        # List some missing MSA hashes for debugging
+        missing_hashes = [task['chunk_hash'] for task in all_tasks if not task['msa_path']][:5]
+        logger.error(f"Missing MSA hashes (first 5): {missing_hashes}")
+        
+        raise ValueError(f"{tasks_without_msa} tasks missing pre-computed MSAs. Run generate_msa.py first.")
+    
+    unique_sequences = len(set(task['seq_hash'] for task in all_tasks))
+    print(f"Unique protein sequences: {unique_sequences}")
     
     # Group tasks into batches
     # When keep_protein_groups=True: keep same-protein tasks together for MSA reuse
@@ -326,46 +391,74 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
     
     overall_start_time = time.time()
     
-    # Process batches in parallel across GPUs with staggered starts
+    # Prepare all batch directories and YAML files upfront
+    batch_configs = []
+    for batch_id, batch_tasks in enumerate(batches):
+        batch_dir = join(project_dir, f'batch_{batch_id}')
+        os.makedirs(batch_dir, exist_ok=True)
+        
+        # Create YAML files for this batch
+        task_mapping = []
+        for task_idx, task in enumerate(batch_tasks):
+            # Create unique name for this prediction
+            if task['chunk_id'] is not None:
+                yaml_name = f"pred_{task['original_idx']}_chunk_{task['chunk_id']}"
+            else:
+                yaml_name = f"pred_{task['original_idx']}"
+            
+            # Write YAML file with MSA path
+            config = get_config(task['smiles'], task['sequence'], task['msa_path'])
+            yaml_path = join(batch_dir, f'{yaml_name}.yaml')
+            with open(yaml_path, 'w') as f:
+                yaml.safe_dump(config, f, default_flow_style=False)
+            
+            task_mapping.append({
+                'yaml_name': yaml_name,
+                'original_idx': task['original_idx'],
+                'chunk_id': task['chunk_id']
+            })
+        
+        batch_configs.append({
+            'batch_id': batch_id,
+            'batch_dir': batch_dir,
+            'task_mapping': task_mapping
+        })
+    
+    # Process batches dynamically across GPUs.
+    # IMPORTANT: We must guarantee that at most one job runs per GPU at a time.
+    # We do that by creating one async worker per GPU that pulls the next batch from a queue.
+    print(f"\nStarting dynamic batch processing across {num_gpus} GPUs...")
+    print(f"Each GPU will continuously pick up batches until all {len(batches)} are complete.\n")
+
+    queue: asyncio.Queue = asyncio.Queue()
+    for cfg in batch_configs:
+        queue.put_nowait(cfg)
+    for _ in range(num_gpus):
+        queue.put_nowait(None)
+
+    async def gpu_worker(gpu_index: int) -> None:
+        while True:
+            cfg = await queue.get()
+            try:
+                if cfg is None:
+                    return
+                func = partial(
+                    subp_batch,
+                    cfg['batch_id'],
+                    cfg['batch_dir'],
+                    gpu_index,
+                    project_dir,
+                    json_dir,
+                    cfg['task_mapping'],
+                )
+                await loop.run_in_executor(pool, func)
+            finally:
+                queue.task_done()
+
     with ProcessPoolExecutor(max_workers=num_gpus) as pool:
-        async_tasks = []
-        
-        for batch_id, batch_tasks in enumerate(batches):
-            gpu_index = batch_id % num_gpus
-            batch_dir = join(project_dir, f'batch_{batch_id}')
-            os.makedirs(batch_dir, exist_ok=True)
-            
-            # Calculate stagger delay for EVERY batch to avoid MSA rate limits
-            # Each batch waits: base_delay * batch_id (spreads all batches over time)
-            batch_stagger = stagger_delay * batch_id
-            
-            # Create YAML files for this batch
-            task_mapping = []
-            for task_idx, task in enumerate(batch_tasks):
-                # Create unique name for this prediction
-                if task['chunk_id'] is not None:
-                    yaml_name = f"pred_{task['original_idx']}_chunk_{task['chunk_id']}"
-                else:
-                    yaml_name = f"pred_{task['original_idx']}"
-                
-                # Write YAML file
-                config = get_config(task['smiles'], task['sequence'])
-                yaml_path = join(batch_dir, f'{yaml_name}.yaml')
-                with open(yaml_path, 'w') as f:
-                    yaml.dump(config, f, default_flow_style=False)
-                
-                task_mapping.append({
-                    'yaml_name': yaml_name,
-                    'original_idx': task['original_idx'],
-                    'chunk_id': task['chunk_id']
-                })
-            
-            # Submit batch to executor with stagger delay
-            func = partial(subp_batch, batch_id, batch_dir, gpu_index, project_dir, 
-                          json_dir, task_mapping, batch_stagger)
-            async_tasks.append(loop.run_in_executor(pool, func))
-        
-        await asyncio.gather(*async_tasks)
+        workers = [asyncio.create_task(gpu_worker(gpu_index)) for gpu_index in range(num_gpus)]
+        await queue.join()
+        await asyncio.gather(*workers)
     
     # Print actual runtime
     total_elapsed = time.time() - overall_start_time
@@ -403,6 +496,23 @@ def combine_result(filepath: str, json_dir: str):
     
     # Collect all results, grouping by original index
     results_by_idx = {}  # {original_idx: [list of result dicts]}
+
+    def extract_affinity_score(result: Dict):
+        # Boltz affinity JSONs commonly include keys like affinity_pred_value{,1,2}.
+        for key in (
+            'affinity_pred_value',
+            'affinity',
+            'pIC50',
+            'score',
+        ):
+            value = result.get(key)
+            if value is None:
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+        return None
     
     for json_file in os.listdir(json_dir):
         if not json_file.endswith('.json'):
@@ -453,8 +563,7 @@ def combine_result(filepath: str, json_dir: str):
             best_affinity = float('-inf')
             
             for result in chunk_results:
-                # Try to extract affinity score (adjust key based on actual boltz output)
-                affinity = result.get('affinity', result.get('pIC50', result.get('score', None)))
+                affinity = extract_affinity_score(result)
                 if affinity is not None and affinity > best_affinity:
                     best_affinity = affinity
                     best_result = result
@@ -509,10 +618,6 @@ if __name__ == "__main__":
                         type=int,
                         default=4,
                         help='Number of GPUs to use (default: 4)')
-    parser.add_argument('--stagger-delay', '-s',
-                        type=float,
-                        default=GPU_STAGGER_DELAY,
-                        help=f'Seconds to wait between GPU batch starts to avoid MSA rate limiting (default: {GPU_STAGGER_DELAY})')
     parser.add_argument('--no-protein-grouping',
                         action='store_true',
                         help='Disable grouping same-protein tasks together (reduces MSA cache efficiency)')
@@ -541,10 +646,10 @@ if __name__ == "__main__":
                 max_seq_len=args.max_seq_len,
                 batch_size=args.batch_size,
                 num_gpus=args.num_gpus,
-                stagger_delay=args.stagger_delay,
                 keep_protein_groups=not args.no_protein_grouping,
                 max_group_size=args.max_group_size,
-                top_n_rows=args.top_n
+                top_n_rows=args.top_n,
+                msa_cache_dir='./cache/msa'
             ))
             
         # Combine results and save as CSV
