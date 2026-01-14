@@ -19,10 +19,11 @@ from datetime import datetime, timedelta
 logger = logging.getLogger(__name__)
 
 # Configuration constants
-MAX_SEQ_LEN = 800       # Maximum sequence length per chunk (safe for 16GB VRAM)
+MAX_SEQ_LEN = 650       # Maximum sequence length per chunk (safe for 16GB VRAM)
 CHUNK_OVERLAP = 200     # Overlap between chunks to avoid cutting binding sites
-BATCH_SIZE = 1         # Number of YAML files per batch directory
+BATCH_SIZE = 13         # Number of YAML files per batch directory
 MAX_GROUP_SIZE = 32     # Maximum tasks per protein group before splitting (avoid huge batches)
+NUM_GPUS = 4           # Default number of GPUs to use
 
 # Boltz prediction parameters
 DIFFUSION_SAMPLES_AFFINITY = 10  # Number of diffusion samples for affinity prediction (higher = better averaging)
@@ -616,8 +617,8 @@ if __name__ == "__main__":
                         help=f'Number of predictions per batch (default: {BATCH_SIZE})')
     parser.add_argument('--num-gpus', '-g',
                         type=int,
-                        default=4,
-                        help='Number of GPUs to use (default: 4)')
+                        default=NUM_GPUS,
+                        help=f'Number of GPUs to use (default: {NUM_GPUS})')
     parser.add_argument('--no-protein-grouping',
                         action='store_true',
                         help='Disable grouping same-protein tasks together (reduces MSA cache efficiency)')
