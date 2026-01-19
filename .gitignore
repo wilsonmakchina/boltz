@@ -165,6 +165,7 @@ cython_debug/
 #   All result files generated from a boltz prediction call
 boltz_results_*/
 
-*_botlz_result/
+*_boltz_result*/*
 
 cache/
+

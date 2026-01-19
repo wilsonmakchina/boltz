@@ -15,6 +15,7 @@ import shutil
 import hashlib
 import time
 from datetime import datetime, timedelta
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,8 @@ MAX_GROUP_SIZE = 32     # Maximum tasks per protein group before splitting (avoi
 NUM_GPUS = 4           # Default number of GPUs to use
 
 # Boltz prediction parameters
-DIFFUSION_SAMPLES_AFFINITY = 10  # Number of diffusion samples for affinity prediction (higher = better averaging)
+SAMPLING_STEPS = 50          # Number of sampling steps for structure prediction
+DIFFUSION_SAMPLES_AFFINITY = 5  # Number of diffusion samples for affinity prediction (higher = better averaging)
 RECYCLING_STEPS = 5              # Number of structure refinement iterations (higher = more accurate)
 SAMPLING_STEPS_AFFINITY = 200     # Number of sampling steps for affinity prediction
 
@@ -115,13 +117,18 @@ def subp_batch(batch_id: int, batch_dir: str, gpu_index: int, project_dir: str, 
         '--out_dir', out_dir,
         '--diffusion_samples_affinity', str(DIFFUSION_SAMPLES_AFFINITY),
         '--sampling_steps_affinity', str(SAMPLING_STEPS_AFFINITY),
-        '--recycling_steps', str(RECYCLING_STEPS)
+        '--recycling_steps', str(RECYCLING_STEPS),
+        '--sampling_steps', str(SAMPLING_STEPS)
     ]
 
     if STEP_SCALE is not None:
         cmd.extend(['--step_scale', str(STEP_SCALE)])
 
-    completed = subprocess.run(cmd, env=env)
+    try:
+        completed = subprocess.run(cmd, env=env, timeout=1800)  # 30 min timeout per batch
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Batch {batch_id} (GPU {gpu_index}) timed out after 30 minutes")
+    
     if completed.returncode != 0:
         raise RuntimeError(
             f"boltz predict failed for batch {batch_id} (GPU {gpu_index}) with exit code {completed.returncode}"
@@ -130,8 +137,9 @@ def subp_batch(batch_id: int, batch_dir: str, gpu_index: int, project_dir: str, 
     # Collect results from the batch
     results_base = join(project_dir, f'boltz_results_{os.path.basename(batch_dir)}', 'predictions')
     if not os.path.exists(results_base):
-        logger.warning(f"Results directory does not exist: {results_base}")
+        raise RuntimeError(f"Batch {batch_id} (GPU {gpu_index}) failed: results directory not created")
     
+    missing_files = []
     for task in task_mapping:
         yaml_name = task['yaml_name']
         original_idx = task['original_idx']
@@ -145,7 +153,13 @@ def subp_batch(batch_id: int, batch_dir: str, gpu_index: int, project_dir: str, 
             output_name = f'{original_idx}_{chunk_id}.json' if chunk_id is not None else f'{original_idx}.json'
             shutil.copy(result_file, join(json_dir, output_name))
         else:
-            logger.warning(f'Result file does not exist: {result_file}')
+            missing_files.append(yaml_name)
+    
+    # Raise error if any affinity files are missing
+    if missing_files:
+        raise RuntimeError(
+            f"Batch {batch_id} (GPU {gpu_index}) missing {len(missing_files)} affinity files: {missing_files}"
+        )
     
     batch_elapsed = time.time() - batch_start_time
     print(f'Batch {batch_id} (GPU {gpu_index}) completed in {batch_elapsed/60:.1f} minutes')
@@ -195,7 +209,8 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
                     keep_protein_groups: bool = True,
                     max_group_size: int = MAX_GROUP_SIZE,
                     top_n_rows: int = None,
-                    msa_cache_dir: str = './cache/msa') -> None:
+                    msa_cache_dir: str = './cache/msa',
+                    specific_batches: List[int] = None) -> None:
     """Run boltz predictions using directory-based batching across multiple GPUs.
     
     Features:
@@ -380,21 +395,16 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
     print()
     
     print(f"Total batches: {len(batches)}")
-    
-    # Estimate runtime
-    avg_time_per_task = 3.0  # minutes (rough estimate based on test run)
-    tasks_per_gpu = len(all_tasks) / num_gpus
-    estimated_minutes = (tasks_per_gpu / batch_size) * batch_size * avg_time_per_task
-    estimated_completion = datetime.now() + timedelta(minutes=estimated_minutes)
-    print(f"Estimated runtime: {estimated_minutes:.1f} minutes (~{estimated_minutes/60:.1f} hours)")
-    print(f"Estimated completion: {estimated_completion.strftime('%Y-%m-%d %H:%M:%S')}")
-    print()
+
     
     overall_start_time = time.time()
     
     # Prepare all batch directories and YAML files upfront
     batch_configs = []
     for batch_id, batch_tasks in enumerate(batches):
+        if specific_batches is not None and batch_id not in specific_batches:
+            continue
+
         batch_dir = join(project_dir, f'batch_{batch_id}')
         os.makedirs(batch_dir, exist_ok=True)
         
@@ -437,6 +447,10 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
     for _ in range(num_gpus):
         queue.put_nowait(None)
 
+    # Track failed batches (thread-safe list for use across workers)
+    failed_batches: List[Tuple[int, str]] = []  # (batch_id, error_message)
+    failed_batches_lock = threading.Lock()
+
     async def gpu_worker(gpu_index: int) -> None:
         while True:
             cfg = await queue.get()
@@ -453,6 +467,12 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
                     cfg['task_mapping'],
                 )
                 await loop.run_in_executor(pool, func)
+            except Exception as e:
+                # Log error and track failed batch, but continue processing
+                error_msg = str(e)
+                print(f"⚠ Batch {cfg['batch_id']} FAILED on GPU {gpu_index}: {error_msg}")
+                with failed_batches_lock:
+                    failed_batches.append((cfg['batch_id'], error_msg))
             finally:
                 queue.task_done()
 
@@ -467,17 +487,30 @@ async def batch_run(filepath: str, json_dir: str, max_seq_len: int = MAX_SEQ_LEN
     print(f"Total runtime: {total_elapsed/60:.1f} minutes ({total_elapsed/3600:.2f} hours)")
     print(f"Average time per task: {total_elapsed/len(all_tasks)/60:.2f} minutes")
     print(f"Completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    
+    # Report failed batches
+    if failed_batches:
+        print(f"\n⚠ WARNING: {len(failed_batches)} batch(es) FAILED:")
+        for batch_id, error_msg in sorted(failed_batches):
+            print(f"  - Batch {batch_id}: {error_msg}")
+        print(f"\nTo re-run failed batches, check the batch directories that still exist.")
+    else:
+        print(f"\n✓ All {len(batches)} batches completed successfully!")
     print(f"{'='*60}\n")
     
-    # Cleanup batch directories
-    for batch_id in range(len(batches)):
-        batch_dir = join(project_dir, f'batch_{batch_id}')
-        if os.path.exists(batch_dir):
-            shutil.rmtree(batch_dir)
-        # Also cleanup boltz results directories
-        results_dir = join(project_dir, f'boltz_results_batch_{batch_id}')
-        if os.path.exists(results_dir):
-            shutil.rmtree(results_dir)
+    # Cleanup batch directories only if all batches succeeded
+    if not failed_batches:
+        for batch_id in range(len(batches)):
+            # Removed: deletion of batch_dir to keep YAML folders
+            # batch_dir = join(project_dir, f'batch_{batch_id}')
+            # if os.path.exists(batch_dir):
+            #     shutil.rmtree(batch_dir)
+            # Also cleanup boltz results directories
+            results_dir = join(project_dir, f'boltz_results_batch_{batch_id}')
+            if os.path.exists(results_dir):
+                shutil.rmtree(results_dir)
+    else:
+        print(f"Intermediate results kept for debugging failed batches.")
         
 def combine_result(filepath: str, json_dir: str):
     """Combine the boltz json results, handling chunked proteins by taking max affinity.
@@ -630,6 +663,10 @@ if __name__ == "__main__":
                         type=int,
                         default=None,
                         help='Process only the first N rows from the CSV file (useful for testing)')
+    parser.add_argument('--rerun-batches',
+                        type=str,
+                        default=None,
+                        help='Comma-separated list of batch IDs to rerun (e.g., "12,286,287,380")')
             
     args = parser.parse_args()
     filepath = args.filepath
@@ -638,6 +675,16 @@ if __name__ == "__main__":
     project_dir = f'{filename}_boltz_result'
     json_dir = join(project_dir, 'json_result')
     
+    # Parse rerun batches if provided
+    specific_batches = None
+    if args.rerun_batches:
+        try:
+            specific_batches = [int(b.strip()) for b in args.rerun_batches.split(',')]
+            print(f"Rerunning specific batches: {specific_batches}")
+        except ValueError:
+            print("Error: --rerun-batches must be a comma-separated list of integers")
+            exit(1)
+
     try:
         # Run boltz predictions
         if not outputcsv_only:
@@ -650,7 +697,8 @@ if __name__ == "__main__":
                 keep_protein_groups=not args.no_protein_grouping,
                 max_group_size=args.max_group_size,
                 top_n_rows=args.top_n,
-                msa_cache_dir='./cache/msa'
+                msa_cache_dir='./cache/msa',
+                specific_batches=specific_batches
             ))
             
         # Combine results and save as CSV
@@ -658,11 +706,5 @@ if __name__ == "__main__":
         
     except KeyboardInterrupt as e:
         print(f"\nInterrupted: {e}")
-    finally:
-        # Cleanup YAML files
-        if os.path.exists(project_dir):
-            for f in os.listdir(project_dir):
-                _, ext = os.path.splitext(f)
-                if ext == '.yaml':
-                    os.remove(join(project_dir, f))
+    # Removed: finally block that deleted YAML files, as they are now kept in batch folders
         

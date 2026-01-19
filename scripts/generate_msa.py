@@ -32,7 +32,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Configuration constants (should match run_affinity.py)
-MAX_SEQ_LEN = 800
+MAX_SEQ_LEN = 650
 CHUNK_OVERLAP = 200
 REQUEST_DELAY = 2.0  # Seconds between MSA requests (conservative)
 
