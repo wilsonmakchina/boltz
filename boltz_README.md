@@ -4,7 +4,7 @@ Parallelized Boltz Affinity Prediction
 This pipeline accelerates Boltz protein-ligand affinity predictions by:
 - **Sequential MSA generation** to avoid API rate limiting
 - **Parallel GPU inference** using pre-computed MSAs
-- **Automatic sequence chunking** for long proteins (>800 residues)
+- **Automatic sequence chunking** for long proteins (>650 residues)
 - **Batch optimization** to maximize MSA cache reuse
 
 ---
@@ -22,7 +22,7 @@ python scripts/generate_msa.py INPUT.csv --cache-dir ./cache --delay 2.0
 **Options:**
 - `--cache-dir`: Cache directory (MSAs stored in `cache/msa/`). Default: `./cache`
 - `--delay`: Seconds between MSA requests to avoid rate limiting. Default: `2.0`
-- `--max-seq-len`: Maximum sequence length before chunking. Default: `800`
+- `--max-seq-len`: Maximum sequence length before chunking. Default: `650`
 - `--top-n N`: Process only first N rows (for testing)
 
 **Output:**
@@ -49,8 +49,7 @@ python run_affinity.py INPUT.csv --num-gpus 4
 - `-o`: Output CSV only (skip prediction, combine existing JSON results)
 - `-n N`: Process only first N rows (for testing)
 - `--num-gpus`: Number of GPUs to use. Default: `4`
-- `--batch-size`: Tasks per batch. Default: `32`
-- `--stagger-delay`: Seconds between batch starts. Default: `10`
+- `--batch-size`: Tasks per batch. Default: `13`
 
 **Input Requirements:**
 - CSV file with columns: `sequence` (protein), `smiles` (ligand)
@@ -75,17 +74,17 @@ python run_affinity.py INPUT.csv --num-gpus 4
 
 ### Sequence Chunking Strategy
 
-Long proteins (>800 residues) are split into overlapping chunks to fit in GPU memory:
+Long proteins (>650 residues) are split into overlapping chunks to fit in GPU memory:
 
 ```
 Original sequence (2000 residues)
-├─ Chunk 0: residues 0-800
-├─ Chunk 1: residues 600-1400  (200 residue overlap)
-└─ Chunk 2: residues 1200-2000 (200 residue overlap)
+├─ Chunk 0: residues 0-650
+├─ Chunk 1: residues 450-1100  (200 residue overlap)
+└─ Chunk 2: residues 900-1550  (200 residue overlap)
 ```
 
 **Why chunk?**
-- GPU memory limit: ~16GB VRAM can handle ~800 residues safely
+- GPU memory limit: ~16GB VRAM can handle ~650 residues safely
 - Each chunk gets its own MSA tailored to that subsequence
 - Overlap prevents splitting potential binding sites
 
@@ -197,12 +196,12 @@ bash boltz_run.sh -f my_data.csv -o
 - Homologs: key = `0, 1, 2, ...`
 
 **Boltz Prediction Parameters:**
-- `diffusion_samples_affinity`: 10 (ensemble predictions)
-- `step_scale`: 1.2 (sampling temperature)
+- `diffusion_samples_affinity`: 5 (ensemble predictions)
 - `recycling_steps`: 5 (refinement iterations)
+- `sampling_steps_affinity`: 200
 
 **GPU Memory Usage:**
-- ~800 residue chunks: ~14-15GB VRAM
+- ~650 residue chunks: ~14-15GB VRAM
 - Adjust `--max-seq-len` if using GPUs with different memory
 
 **File Structure:**
@@ -229,6 +228,6 @@ project/
 - **First run:** Always run `generate_msa.py` before `run_affinity.py`
 - **Resume:** If MSA generation is interrupted, re-run `generate_msa.py` (skips existing)
 - **Validation:** `run_affinity.py` validates all MSAs exist before starting
-- **Chunking:** Automatic for sequences >800 residues (configurable)
+- **Chunking:** Automatic for sequences >650 residues (configurable)
 - **Parallelization:** Best with 4 GPUs; adjust `--num-gpus` for your hardware
 
